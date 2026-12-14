@@ -37,6 +37,8 @@ final class HostStream {
     /// This stream's own HiDPI virtual display (one per stream, side by side, so streamed windows
     /// never overlap). nil: shared from the window's own display.
     var display: VirtualDisplay?
+    /// A display can exist even when placement or capture fell back to the desktop.
+    var capturedVirtualID: CGDirectDisplayID?
     /// The display it had before the viewer's screen size changed, until the window is on the new one.
     var previousDisplay: VirtualDisplay?
     /// Where the window sits on the display it's captured on, relative to the display's top-left: it
@@ -154,7 +156,7 @@ final class Host {
     // A HiDPI virtual display per streamed window, each sized to the viewer's screen (see
     // VirtualDisplay.swift and HostStream.display).
     private var viewerPoints: CGSize?
-    /// A display failed to come up (or the API is missing): from then on, windows are shared where they are.
+    /// Suppress further display creation attempts until a new viewer connects.
     private var vdisplayFailed = false
     private var hasVirtualDisplays: Bool { streams.values.contains { $0.display != nil || $0.previousDisplay != nil } }
 
@@ -209,6 +211,7 @@ final class Host {
         } else {
             clipboard = nil
         }
+        server.hostFeatures |= Wire.Feature.pinnedMessages
         server.onKeyframeRequest = { [weak self] s in main.async { self?.stream(s)?.pipeline.requestKeyframe() } }
         server.onVideoPathOpen = { [weak self] in
             main.async { self?.streams.values.filter(\.subscribed).forEach { $0.pipeline.requestKeyframe() } }
@@ -219,6 +222,15 @@ final class Host {
             main.async {
                 DisplayGate.whenIdle { [weak self] in
                     guard let self, let st = stream(s) else { return }
+                    if pinsMessages(st) {
+                        guard st.subscribed, !st.placing else { return }
+                        if t == .mouseDown || t == .key || t == .scroll {
+                            guard let frame = cgBounds(of: st.windowID), onOwnDisplay(st, frame: frame) else {
+                                rejectDisplay(st)
+                                return
+                            }
+                        }
+                    }
                     if t == .mouseDown || t == .key || t == .scroll { lastInput[st.appKey] = (st.id, Date()) }
                     injector.handle(t, p, target: st.target)
                     server.noteInjected(st.id)
@@ -259,7 +271,15 @@ final class Host {
             }
         }
         server.onViewerConnected = { [weak self] in
-            main.async { self?.clipboard?.disconnected(); self?.stopFollowing(); self?.cancelTeardown(); self?.serially { await $0.resetStreams() } }
+            main.async {
+                self?.clipboard?.disconnected()
+                self?.stopFollowing()
+                self?.cancelTeardown()
+                self?.serially { host in
+                    await host.resetStreams()
+                    host.vdisplayFailed = false
+                }
+            }
         }
         server.onViewerGone = { [weak self] in
             main.async { self?.clipboard?.disconnected(); self?.stopFollowing(); self?.serially { await $0.resetStreams() }; self?.scheduleTeardown() }
@@ -713,8 +733,36 @@ final class Host {
         await removeDisplays(of: s)
     }
 
-    /// Tells the viewer about stream `s` (its ID, size, title, chrome) and starts sending it.
+    private func pinsMessages(_ s: HostStream) -> Bool {
+        !isSynthetic && s.appKey == "com.apple.MobileSMS" && server.viewerPinsMessages
+    }
+
+    // Main queue, outside display transitions.
+    private func onOwnDisplay(_ s: HostStream, frame: CGRect) -> Bool {
+        guard !frame.isEmpty, let vd = s.display, s.capturedVirtualID == vd.displayID,
+              CGDisplayIsOnline(vd.displayID) != 0, CGDisplayIsInMirrorSet(vd.displayID) == 0 else { return false }
+        return vd.bounds.insetBy(dx: -1, dy: -1).contains(frame)
+    }
+
+    private func rejectDisplay(_ s: HostStream) {
+        let id: UInt16 = s.subscribed ? s.id : 0
+        s.subscribed = false
+        s.pipeline.enabled = false
+        Log.error(.vdisplay, "stream #\(s.id): Messages requires an unmirrored virtual display; check Sharing and Accessibility")
+        server.sendControl(message(.streamClosed, stream: id) {
+            $0.u8(StreamCloseReason.displayUnavailable.rawValue); $0.u32(s.windowID)
+        })
+        serially { await $0.viewerClosed(s.id) }
+    }
+
+    /// Tells the viewer about its stream and starts sending frames.
     private func announce(_ s: HostStream) {
+        if pinsMessages(s) {
+            guard let frame = cgBounds(of: s.windowID), onOwnDisplay(s, frame: frame) else {
+                rejectDisplay(s)
+                return
+            }
+        }
         s.subscribed = true
         s.pipeline.enabled = true
         server.sendControl(message(.streamOpened, stream: s.id) { $0.u32(s.windowID); $0.str(s.appKey); $0.str(s.appName) })
@@ -836,7 +884,8 @@ final class Host {
         var content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
         guard let app = window.owningApplication else { throw HostError("that window has no owning app") }
         var onOwnDisplay = false
-        if let vd = await ensureDisplay(for: s), let placed = await place(window, pid: app.processID, on: vd, for: s) {
+        let anchor = Self.appKey(app) == "com.apple.MobileSMS" && server.viewerPinsMessages
+        if let vd = await ensureDisplay(for: s), let placed = await place(window, pid: app.processID, on: vd, for: s, anchor: anchor) {
             (window, content) = placed
             onOwnDisplay = true
         } else if let vd = s.display {
@@ -874,6 +923,7 @@ final class Host {
         let pinned = onOwnDisplay ? s.display : nil
 
         await s.stopCapture()
+        s.capturedVirtualID = nil
         s.awaitingResize = nil
 
         let filter = self.filter(for: s, app: app, display: display, content: content)
@@ -903,6 +953,7 @@ final class Host {
         cap.onFrame = { [pipeline = s.pipeline] in pipeline.push($0, capturedAt: $1) }
         try await cap.start(filter: filter, region: region(start, startDisplay), pixelSize: pixels(start), fps: opts.fps, queue: s.pipeline.q)
         s.capture = cap
+        s.capturedVirtualID = pinned?.displayID
         log("stream #\(s.id): window \(window.windowID): \(title) (\(Int(start.width))x\(Int(start.height)) pt at \(Int(start.minX)),\(Int(start.minY))"
             + " on \(pinned.map { "its virtual display \($0.displayID)" } ?? "display \(displayID)"), scale \(scale))")
 
@@ -912,6 +963,10 @@ final class Host {
             guard let self, let s, !s.closed, !s.gone, !s.placing, !DisplayGate.busy else { return }
             guard let b = cgBounds(of: s.windowID) else { serially { await $0.windowGone(s) }; return }
             let d = CGDisplayBounds(displayID)
+            if s.subscribed && pinsMessages(s) && !self.onOwnDisplay(s, frame: b) {
+                rejectDisplay(s)
+                return
+            }
             s.target.frame = b
             // A viewer resize has settled once the bounds show what the app accepted (or it took too long).
             var settled = false
@@ -923,11 +978,19 @@ final class Host {
             // Pinned: on its own virtual display nothing but us should move the window (a drag that
             // reached the remote title bar once dragged it half off the display). Put it back, at the
             // same place relative to the display (the display itself may have been moved).
-            let want = CGPoint(x: d.minX + s.offset.x, y: d.minY + s.offset.y)
-            if pinned != nil, s.awaitingResize == nil, b.size == s.current.size,
+            let want: CGPoint
+            if s.subscribed, pinsMessages(s), let pinned {
+                want = messagesOrigin(in: pinned.usableBounds, size: b.size)
+            } else {
+                want = CGPoint(x: d.minX + s.offset.x, y: d.minY + s.offset.y)
+            }
+            if pinned != nil, !settled, s.awaitingResize == nil, b.size == s.current.size,
                abs(b.minX - want.x) > 0.5 || abs(b.minY - want.y) > 0.5,
                d.contains(want), d.contains(b.origin), let ax = s.target.ax() {
-                axSetFrame(ax, origin: want, size: nil)
+                if !axSetFrame(ax, origin: want, size: nil), s.subscribed, pinsMessages(s) {
+                    rejectDisplay(s)
+                    return
+                }
                 log("stream #\(s.id): the window was moved on this Mac; putting it back")
                 return
             }
@@ -1035,22 +1098,34 @@ final class Host {
 
     // MARK: Resizing from the viewer
 
-    /// The viewer resized its window for stream `s`: give the window that size, keeping its top-left corner
+    /// Keep the compose field and the emoji button against the edges so macOS opens
+    /// popovers inward. Capture and input still use the window's actual frame.
+    private func messagesOrigin(in area: CGRect, size: CGSize) -> CGPoint {
+        CGPoint(x: max(area.minX, area.maxX - size.width), y: max(area.minY, area.maxY - size.height))
+    }
+
+    /// The viewer resized its window for stream `s`: normally keep its top-left corner
     /// (moved left/up only if it would run off its display). The app may clamp it; windowInfo then
     /// reports the real size, stamped with `id` so the viewer can tell it from a change made here.
     private func resize(_ s: HostStream, to requested: CGSize, id: UInt32) {
         if s.synthetic != nil { resizeSynthetic(s, to: requested, id: id); return }
         guard let cur = cgBounds(of: s.windowID) else { acknowledgeResize(s, id); return }
-        let area = displayArea(containing: cur)
+        let anchored = pinsMessages(s)
+        if anchored {
+            guard s.subscribed, !s.placing else { return }
+            guard onOwnDisplay(s, frame: cur) else { rejectDisplay(s); return }
+        }
+        let area = anchored ? s.display?.usableBounds : displayArea(containing: cur)
         var size = requested
         if let area { size = CGSize(width: min(size.width, area.width), height: min(size.height, area.height)) }
         // Ignore a request for the size the window already has (or is already on its way to).
         let effective = s.awaitingResize?.size ?? cur.size
-        if sameSize(size, effective) {
+        let desired = anchored ? area.map { messagesOrigin(in: $0, size: size) } : nil
+        if sameSize(size, effective) && (desired == nil || desired == cur.origin) {
             if s.awaitingResize != nil { s.awaitingResize?.id = id } else { acknowledgeResize(s, id) }
             return
         }
-        var origin = cur.origin
+        var origin = desired ?? cur.origin
         if let area {
             if origin.x + size.width > area.maxX { origin.x = max(area.minX, area.maxX - size.width) }
             if origin.y + size.height > area.maxY { origin.y = max(area.minY, area.maxY - size.height) }
@@ -1123,7 +1198,9 @@ final class Host {
         guard opts.virtualDisplay, !isSynthetic else { return }
         let size = VirtualDisplay.normalized(points)
         for s in streams.values.sorted(by: { $0.id < $1.id }) where s.synthetic == nil && !s.closed {
-            if let d = s.display, d.points == size { continue }
+            if let d = s.display, d.points == size {
+                if !pinsMessages(s) || onOwnDisplay(s, frame: cgBounds(of: s.windowID) ?? .zero) { continue }
+            }
             if s.display == nil, vdisplayFailed { continue }
             guard let w = await Host.windows(for: "moving to a resized display")?.first(where: { $0.windowID == s.windowID }) else {
                 Log.info(.vdisplay, "stream #\(s.id): window \(s.windowID) isn't listed, so it isn't moved to a \(Int(size.width))x\(Int(size.height)) pt display")
@@ -1160,7 +1237,7 @@ final class Host {
     @MainActor
     private func ensureDisplay(for s: HostStream) async -> VirtualDisplay? {
         guard opts.virtualDisplay, !isSynthetic, let pts = viewerPoints else { return s.display }
-        if let d = s.display, d.points == VirtualDisplay.normalized(pts) { return d }
+        if let d = s.display, d.points == VirtualDisplay.normalized(pts), CGDisplayIsOnline(d.displayID) != 0 { return d }
         guard !vdisplayFailed else { return s.display }
         let others = streams.values.filter { $0 !== s }.reduce(0) { $0 + ($1.display == nil ? 0 : 1) }
         guard others < opts.maxStreams else { Log.info(.vdisplay, "stream #\(s.id): \(others) virtual displays already, so no new one"); return s.display }
@@ -1176,7 +1253,7 @@ final class Host {
             return vd
         } catch {
             vdisplayFailed = true
-            Log.error(.vdisplay, "virtual display unavailable after \(Int(Date().timeIntervalSince(t0) * 1000)) ms, so windows are shared from their own display from now on: \(Log.describe(error))")
+            Log.error(.vdisplay, "virtual display unavailable after \(Int(Date().timeIntervalSince(t0) * 1000)) ms; retry on next connection: \(Log.describe(error))")
             return s.display
         }
     }
@@ -1200,22 +1277,23 @@ final class Host {
         for vd in [s.previousDisplay, s.display].compactMap({ $0 }) { await removeDisplay(vd, of: s) }
     }
 
-    /// Moves `window` to the top-left of the usable part of its stream's display with Accessibility
+    /// Moves `window` to the chosen corner of its stream's display with Accessibility
     /// (shrunk only if it doesn't fit), then waits for ScreenCaptureKit to see it there. Returns the
     /// window and content as now listed, or nil to carry on where it is.
     @MainActor
-    private func place(_ window: SCWindow, pid: pid_t, on vd: VirtualDisplay, for s: HostStream) async -> (SCWindow, SCShareableContent)? {
+    private func place(_ window: SCWindow, pid: pid_t, on vd: VirtualDisplay, for s: HostStream, anchor: Bool) async -> (SCWindow, SCShareableContent)? {
         let id = window.windowID
         let start = cgBounds(of: id) ?? window.frame
         let area = vd.usableBounds
         if !area.insetBy(dx: -1, dy: -1).contains(start) {
-            guard let ax = axWindow(pid: pid, frame: start) else {
+            guard let ax = axWindow(pid: pid, frame: start, preferredID: id) else {
                 log("could not find window \(id) through Accessibility, so it stays on its display (is Accessibility allowed?)")
                 return nil
             }
             let fits = start.width <= area.width && start.height <= area.height
             let size = fits ? nil : CGSize(width: min(start.width, area.width), height: min(start.height, area.height))
-            if !axSetFrame(ax, origin: area.origin, size: size) {
+            let origin = anchor ? messagesOrigin(in: area, size: size ?? start.size) : area.origin
+            if !axSetFrame(ax, origin: origin, size: size) {
                 Log.info(.vdisplay, "Accessibility refused to move window \(id) onto virtual display \(vd.displayID)")
             }
             if s.moved == nil { s.moved = start }
@@ -1242,7 +1320,7 @@ final class Host {
     private func restoreMovedWindow(_ s: HostStream) {
         guard let original = s.moved else { return }
         s.moved = nil
-        guard let now = cgBounds(of: s.windowID), let ax = axWindow(pid: s.pid, frame: now) else { return }
+        guard let now = cgBounds(of: s.windowID), let ax = axWindow(pid: s.pid, frame: now, preferredID: s.windowID) else { return }
         axSetFrame(ax, origin: original.origin, size: now.size == original.size ? nil : original.size)
     }
 

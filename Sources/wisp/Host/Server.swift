@@ -167,6 +167,10 @@ final class Server {
     private var viewerName = ""
     private var viewerSince: Date?
     private var viewerFeatures: UInt32 = 0
+    var viewerPinsMessages: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return viewer != nil && viewerFeatures & Wire.Feature.pinnedMessages != 0
+    }
     /// The current viewer lets us open streams for new windows by themselves (Wire.Feature.followsNewWindows).
     var viewerFollowsNewWindows: Bool {
         lock.lock(); defer { lock.unlock() }

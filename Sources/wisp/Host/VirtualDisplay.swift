@@ -309,10 +309,13 @@ enum DisplayGate {
 // MARK: - Moving a window with Accessibility
 
 /// The app's Accessibility window whose frame best matches `frame` (global top-left points).
-func axWindow(pid: pid_t, frame: CGRect) -> AXUIElement? {
+func axWindow(pid: pid_t, frame: CGRect, preferredID: CGWindowID? = nil) -> AXUIElement? {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString, &value) == .success,
           let all = value as? [AXUIElement] else { return nil }
+    if let preferredID, let exact = all.first(where: { cgWindowID(of: $0) == preferredID }) {
+        return exact
+    }
     func distance(_ w: AXUIElement) -> CGFloat {
         guard let r = axFrame(of: w) else { return .infinity }
         return abs(r.minX - frame.minX) + abs(r.minY - frame.minY) + abs(r.width - frame.width) + abs(r.height - frame.height)

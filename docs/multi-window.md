@@ -1,5 +1,17 @@
 # Multi-window Wisp: remote windows that behave like local apps
 
+## Local iShareScreen extension for Messages
+
+Bit 28 in both v2 hello messages selects pinned Messages. The viewer sends
+one work area and uses normal resizeWindow messages. The host positions
+Messages at the lower-right of the usable virtual display to keep the
+compose popovers inside the window crop. Placement uses the window ID
+before falling back to frame matching. A missing, mirrored or misplaced
+display ends this opt-in stream with reason 240. A new connection resets
+the display failure latch. Other viewers retain physical-display fallback.
+Windows loopback tests cover negotiation and failure handling. Placement,
+popovers and reconnect still need testing on an idle Mac.
+
 The product was called WCast until November 2026; the history below uses its current name, Wisp.
 
 Status: stages 1–3 built (stage 2: §8, stage 3: §9, November 2026), and stage 4's mirrored menu bar (§10); the rest of stage 4 is design. The app around it (menu bar item, tailnet discovery and identity, host window) is §11. Native window controls, Dock reopen and new windows that follow are §12. October–November 2026.

@@ -47,13 +47,17 @@ public enum Wire {
         /// Clipboard sync (the clipboard* messages). Sent in hello by a viewer and in helloAck by a host
         /// that can sync; each side sends clipboard messages only to a peer that announced it.
         public static let clipboard: UInt32 = 1 << 1
+        /// Private v2 extension. Messages must be on its own display, with
+        /// the compose controls against its lower-right corner.
+        public static let pinnedMessages: UInt32 = 1 << 28
 
         /// "0x1 (followsNewWindows)", for the log.
         public static func describe(_ bits: UInt32) -> String {
             var names: [String] = []
             if bits & followsNewWindows != 0 { names.append("followsNewWindows") }
             if bits & clipboard != 0 { names.append("clipboard") }
-            let unknown = bits & ~(followsNewWindows | clipboard)
+            if bits & pinnedMessages != 0 { names.append("pinnedMessages") }
+            let unknown = bits & ~(followsNewWindows | clipboard | pinnedMessages)
             if unknown != 0 { names.append("unknown 0x\(String(unknown, radix: 16))") }
             return "0x\(String(bits, radix: 16))" + (names.isEmpty ? "" : " (\(names.joined(separator: ", ")))")
         }
@@ -76,6 +80,7 @@ public enum StreamCloseReason: UInt8 {
     case replaced = 2    // the host operator chose another window to share instead
     case limit = 3       // too many streams open
     case failed = 4      // the window doesn't exist or couldn't be captured
+    case displayUnavailable = 240  // only for viewers opting into pinnedMessages
 
     public var text: String {
         switch self {
@@ -84,6 +89,7 @@ public enum StreamCloseReason: UInt8 {
         case .replaced: "the host shares another window now"
         case .limit: "too many windows are open at once"
         case .failed: "the window isn't available on the host"
+        case .displayUnavailable: "Messages needs its own virtual display"
         }
     }
 }
